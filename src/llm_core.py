@@ -167,7 +167,7 @@ def _is_ollama_native_url(url: str) -> bool:
     if _host_match(url, "ollama.com"):
         return True
     local_ollama_host = host in {"localhost", "127.0.0.1", "0.0.0.0", "::1"} or parsed.port == 11434
-    return local_ollama_host and (path == "/api" or path.startswith("/api/"))
+    return local_ollama_host and (path in {"", "/api"} or path.startswith("/api/"))
 
 
 def _ollama_api_root(url: str) -> str:
@@ -186,6 +186,13 @@ def _ollama_api_root(url: str) -> str:
     if _host_match(url, "ollama.com"):
         root = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "https://ollama.com"
         return root.rstrip("/") + "/api"
+    local_ollama_host = (
+        (parsed.hostname or "") in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+        or parsed.port == 11434
+    )
+    if local_ollama_host and path == "":
+        root = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else url
+        return root.rstrip("/") + "/api"
     return url
 
 
@@ -193,6 +200,30 @@ def _normalize_ollama_url(url: str) -> str:
     """Ensure a native Ollama URL points at /api/chat."""
     base = _ollama_api_root(url)
     return base.rstrip("/") + "/chat"
+
+
+def _normalize_openai_chat_url(url: str) -> str:
+    """Ensure an OpenAI-compatible base URL points at /chat/completions."""
+    base = (url or "").strip().rstrip("/")
+    if not base:
+        return base
+    if base.endswith("/chat/completions") or base.endswith("/completions"):
+        return base
+    if base.endswith("/models"):
+        base = base[: -len("/models")].rstrip("/")
+    return base + "/chat/completions"
+
+
+def _normalize_openai_models_url(url: str) -> str:
+    """Ensure an OpenAI-compatible base URL points at /models."""
+    base = (url or "").strip().rstrip("/")
+    if not base:
+        return base
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    elif base.endswith("/models"):
+        return base
+    return base + "/models"
 
 
 def _ollama_normalize_tool_messages(messages: List[Dict]) -> List[Dict]:
@@ -662,7 +693,7 @@ def list_model_ids(base_chat_url: str, timeout: int = LLMConfig.DEFAULT_TIMEOUT,
         if provider == "ollama":
             models_url = _ollama_api_root(base_chat_url) + "/tags"
         else:
-            models_url = base_chat_url.replace("/chat/completions", "/models")
+            models_url = _normalize_openai_models_url(base_chat_url)
         r = httpx.get(models_url, headers=h, timeout=timeout)
         r.raise_for_status()
         data = r.json()
@@ -748,7 +779,7 @@ def llm_call(url: str, model: str, messages: List[Dict], temperature: float = LL
             stream=False, num_ctx=get_context_length(url, model),
         )
     else:
-        target_url = url
+        target_url = _normalize_openai_chat_url(url)
         payload = {
             "model": model,
             "messages": messages_copy,
@@ -868,7 +899,7 @@ async def llm_call_async(
             stream=False, num_ctx=get_context_length(url, model),
         )
     else:
-        target_url = url
+        target_url = _normalize_openai_chat_url(url)
         h = _provider_headers(provider, headers)
         payload = {
             "model": model,
@@ -971,7 +1002,7 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
             stream=True, tools=tools, num_ctx=get_context_length(url, model),
         )
     else:
-        target_url = url
+        target_url = _normalize_openai_chat_url(url)
         payload = {
             "model": model,
             "messages": messages_copy,
