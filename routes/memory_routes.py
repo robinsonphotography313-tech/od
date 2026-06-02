@@ -334,7 +334,7 @@ def setup_memory_routes(memory_manager: MemoryManager, session_manager: SessionM
                  raise HTTPException(404, "Session not found — needed for LLM config")
         else:
             endpoint_url, model, headers = resolve_endpoint("utility", owner=_owner(request))
-    
+
         if not endpoint_url or not model:
             raise HTTPException(400, "No LLM model configured. Set a default model in Settings.")
 

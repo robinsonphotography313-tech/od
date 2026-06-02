@@ -323,6 +323,10 @@ Key settings:
 | `LLM_HOST` | `localhost` | Your LLM server (e.g. `llm-host.local:8000`) |
 | `LLM_HOSTS` | -- | Comma-separated list for model discovery |
 | `OPENAI_API_KEY` | -- | Optional OpenAI key. Prefer adding providers in the app unless pre-seeding. |
+| `CODEX_BIN` | `codex` | Optional path/name for the official Codex CLI used by Settings -> Integrations -> Codex / ChatGPT sign-in. |
+| `CODEX_HOME` | Codex default | Optional Codex credential/config home. If unset, the Codex CLI uses its own default, normally `~/.codex`. |
+| `ODYSSEUS_CODEX_AUTH_ENABLED` | `true` | Enables the admin-gated Codex / ChatGPT device-code auth UI. Set to `false` to hide/disable the flow. |
+| `ODYSSEUS_CODEX_MODEL_PROVIDER_ENABLED` | `false` | Enables the experimental Add Models -> OpenAI subscription provider backed by `codex exec`. |
 | `SEARXNG_INSTANCE` | `http://localhost:8080` | SearXNG URL. Docker overrides this to `http://searxng:8080`. |
 | `SEARXNG_SECRET` | generated on first Docker boot | Optional SearXNG cookie/CSRF secret. Leave blank unless you need to pin it. |
 | `APP_BIND` | `127.0.0.1` | Docker Compose host bind address for the web UI. Use `0.0.0.0` only for intentional LAN/reverse-proxy access. |
@@ -346,6 +350,41 @@ npx -y @playwright/mcp@latest --version
 ```
 
 That installs `@playwright/mcp` plus Playwright (~300MB total). Restart Odysseus and the server will register at startup.
+
+### Codex / ChatGPT Sign-In
+Admins can link the Odysseus host to Codex from **Settings -> Integrations -> Codex / ChatGPT**. Odysseus starts the official Codex CLI device-code flow, equivalent to:
+
+```bash
+codex login --device-auth
+```
+
+The UI shows the verification URL and one-time device code, polls the CLI process for completion, and then uses `codex login status` / `codex logout` for status checks and unlinking. Install the Codex CLI first (`npm install -g @openai/codex`, or the current official install method), and set `CODEX_BIN` only if `codex` is not on the service user's `PATH`.
+
+Security notes:
+
+- Odysseus does not read, copy, or store Codex access or refresh tokens. Credential storage stays with Codex, normally under `~/.codex`.
+- Treat `~/.codex/auth.json`, any custom `CODEX_HOME`, and Codex login logs as secrets. Do not commit or upload them.
+- The Codex sign-in routes are admin-gated because logout/unlink affects the Codex identity available to the Odysseus host.
+- If you run Odysseus in Docker, mount a persistent, private Codex home and set strict host permissions, or sign-in state will be lost when the container is recreated.
+- Device-code auth can be disabled by a ChatGPT workspace admin. In that case the UI reports the Codex CLI failure and you must use a supported Codex login method outside Odysseus.
+
+
+### OpenAI Subscription Model Provider
+
+The sign-in above can optionally become a shared text LLM source. Set `ODYSSEUS_CODEX_MODEL_PROVIDER_ENABLED=true`, restart Odysseus, sign in under **Settings -> Integrations -> Codex / ChatGPT**, then open **Settings -> Add Models -> OpenAI subscription** and click **Add**.
+
+This path is intentionally narrow:
+
+- It uses the official Codex CLI as the credential authority. Odysseus does not read or store Codex access or refresh tokens.
+- It registers an owner-scoped virtual endpoint, `codex-cli://chat`, with no API key field.
+- It plugs into the same shared LLM resolver as API-key endpoints, so Default, Utility, Research, task, email, document, and naming flows can use it when selected.
+- It is text-LLM only, non-streaming, and starts a fresh `codex exec` process for each request.
+- It does not enable agent tools, tool-call event mapping, or Codex session resume.
+- If the Codex provider fails, Odysseus returns that error instead of falling through to metered API fallbacks.
+
+Docker installs persist Codex state at `./data/codex` and set `CODEX_HOME=/app/.codex` by default. Keep that host directory private, just like any other credential store.
+
+MCP is not used for this authentication path. Odysseus MCP settings manage tool servers and are admin-only command execution plumbing; Codex account login belongs with provider/integration setup and should remain isolated from MCP server registration.
 
 ## Architecture
 ```

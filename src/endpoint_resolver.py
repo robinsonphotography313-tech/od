@@ -165,6 +165,13 @@ def _ollama_api_root(base: str) -> str:
 
 def build_chat_url(base: str) -> str:
     """Return the correct chat endpoint URL for a given base."""
+    raw = (base or "").strip().rstrip("/")
+    try:
+        from src.codex_model_provider import is_codex_provider_url
+        if is_codex_provider_url(raw):
+            return raw
+    except Exception:
+        pass
     base = resolve_url(base)
     provider = _detect_provider(base)
     if provider == "anthropic":
@@ -176,6 +183,13 @@ def build_chat_url(base: str) -> str:
 
 def build_models_url(base: str) -> str:
     """Return the provider-specific model-list endpoint URL for a base."""
+    raw = (base or "").strip().rstrip("/")
+    try:
+        from src.codex_model_provider import is_codex_provider_url
+        if is_codex_provider_url(raw):
+            return raw
+    except Exception:
+        pass
     base = resolve_url(base)
     provider = _detect_provider(base)
     if provider == "anthropic":
@@ -185,8 +199,22 @@ def build_models_url(base: str) -> str:
     return base + "/models"
 
 
+def _codex_provider_disabled(base: str) -> bool:
+    try:
+        from src.codex_model_provider import codex_model_provider_enabled, is_codex_provider_url
+        return is_codex_provider_url(base) and not codex_model_provider_enabled()
+    except Exception:
+        return False
+
+
 def build_headers(api_key: Optional[str], base: str) -> Dict[str, str]:
     """Build auth headers for an endpoint."""
+    try:
+        from src.codex_model_provider import is_codex_provider_url
+        if is_codex_provider_url(base):
+            return {}
+    except Exception:
+        pass
     provider = _detect_provider(base)
     headers: Dict[str, str] = {}
     if provider == "anthropic":
@@ -273,6 +301,8 @@ def resolve_endpoint(
             return fallback_url, fallback_model, fallback_headers
 
         base = normalize_base(ep.base_url)
+        if _codex_provider_disabled(base):
+            return fallback_url, fallback_model, fallback_headers
         chat_url = build_chat_url(base)
         headers = build_headers(ep.api_key, base)
 
@@ -313,6 +343,8 @@ def resolve_endpoint_by_id(
         if not ep:
             return None
         base = normalize_base(ep.base_url)
+        if _codex_provider_disabled(base):
+            return None
         chat_url = build_chat_url(base)
         headers = build_headers(ep.api_key, base)
         m = (model or "").strip()
