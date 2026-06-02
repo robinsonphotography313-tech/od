@@ -29,7 +29,11 @@ for _stub in [
     "core.auth",
     "src.endpoint_resolver",
 ]:
-    if _stub not in sys.modules:
+    existing = sys.modules.get(_stub)
+    if existing is None or (
+        _stub == "core.database"
+        and isinstance(getattr(existing, "__file__", None), str)
+    ):
         m = types.ModuleType(_stub)
         # Provide the names the importers will look up.
         if _stub == "core.database":
@@ -50,6 +54,22 @@ for _stub in [
         elif _stub == "core.auth":
             m.AuthManager = MagicMock()
         sys.modules[_stub] = m
+        if "." in _stub:
+            parent_name, _, child_name = _stub.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if parent is not None:
+                setattr(parent, child_name, m)
+
+_CORE_DB_STUB = sys.modules["core.database"]
+
+
+@pytest.fixture(autouse=True)
+def _use_core_database_stub(monkeypatch):
+    monkeypatch.setitem(sys.modules, "core.database", _CORE_DB_STUB)
+    parent = sys.modules.get("core")
+    if parent is not None:
+        monkeypatch.setattr(parent, "database", _CORE_DB_STUB, raising=False)
+
 
 from fastapi import HTTPException
 
@@ -184,7 +204,7 @@ def _import_webhook_helper():
     import line) and ensure core.database exposes the names the import chain
     (core/__init__ → session_manager) looks up."""
     for _name in ("Webhook", "ChatMessage"):
-        setattr(sys.modules["core.database"], _name, MagicMock())
+        setattr(_CORE_DB_STUB, _name, MagicMock())
     if "src.webhook_manager" not in sys.modules:
         wm = types.ModuleType("src.webhook_manager")
         wm.WebhookManager = MagicMock()
@@ -283,7 +303,7 @@ def _ep(name, owner, *, is_enabled=True):
 
 def _select(rows, owner):
     wh_mod = _import_webhook_helper()
-    sys.modules["core.database"].ModelEndpoint = _ModelEndpoint
+    _CORE_DB_STUB.ModelEndpoint = _ModelEndpoint
     return wh_mod._first_enabled_endpoint(_DB(rows), owner)
 
 

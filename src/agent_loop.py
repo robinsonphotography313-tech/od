@@ -475,6 +475,24 @@ _ADMIN_SCHEMA_NAMES = frozenset([
 ])
 _TOOL_SELECTION_TIMEOUT_SECONDS = 1.5
 
+
+def _local_tool_schemas_for_endpoint(
+    endpoint_supports: Optional[bool],
+    wants_mcp: bool,
+    mcp_schemas: Optional[List[Dict]],
+) -> List[Dict]:
+    """Return native schemas for non-API/local endpoints.
+
+    An explicit per-endpoint ``supports_tools=False`` must be absolute. Some
+    local wrapper/completion endpoints set this flag because they can still
+    follow fenced tool instructions, but should not receive OpenAI-style
+    ``tools`` payloads.
+    """
+    if endpoint_supports is False:
+        return []
+    return list(mcp_schemas or []) if wants_mcp and mcp_schemas else []
+
+
 # Admin tool keywords — if the last user message contains any of these, include admin tools
 _ADMIN_KEYWORDS = [
     "session", "sessions", "chat", "chats", "conversation", "conversations",
