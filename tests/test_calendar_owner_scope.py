@@ -13,14 +13,29 @@ dropped (the original cross-tenant behavior).
 """
 import ast
 import asyncio
+import importlib
+import os
 import sys
 import types
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from fastapi import HTTPException
+
+
+def _load_real_database_module():
+    """Bypass collection-time stubs left by lightweight import tests."""
+    os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+    mod = sys.modules.get("core.database")
+    if isinstance(mod, Mock) or (mod is not None and not getattr(mod, "__file__", None)):
+        sys.modules.pop("core.database", None)
+        core_pkg = sys.modules.get("core")
+        if core_pkg is not None and getattr(core_pkg, "database", None) is mod:
+            delattr(core_pkg, "database")
+    return importlib.import_module("core.database")
 
 
 def test_get_upcoming_events_is_owner_scoped():
@@ -35,6 +50,44 @@ def test_get_upcoming_events_is_owner_scoped():
     assert "join(CalendarCal)" in body
     assert "if owner is not None:" in body
     assert "q.filter(CalendarCal.owner == owner)" in body
+
+
+def test_get_upcoming_events_runtime_is_owner_scoped():
+    db = _load_real_database_module()
+    db.Base.metadata.create_all(bind=db.engine)
+    soon = datetime.utcnow() + timedelta(days=2)
+    end = soon + timedelta(hours=1)
+
+    s = db.SessionLocal()
+    try:
+        s.merge(db.CalendarCal(id="cal-alice", owner="alice", name="Alice"))
+        s.merge(db.CalendarCal(id="cal-bob", owner="bob", name="Bob"))
+        s.merge(db.CalendarEvent(
+            uid="ev-alice",
+            calendar_id="cal-alice",
+            summary="Alice 1:1",
+            dtstart=soon,
+            dtend=end,
+        ))
+        s.merge(db.CalendarEvent(
+            uid="ev-bob",
+            calendar_id="cal-bob",
+            summary="Bob 1:1",
+            dtstart=soon,
+            dtend=end,
+        ))
+        s.commit()
+    finally:
+        s.close()
+
+    alice = {e["uid"] for e in db.get_upcoming_events("alice")}
+    bob = {e["uid"] for e in db.get_upcoming_events("bob")}
+    everyone = {e["uid"] for e in db.get_upcoming_events(None)}
+
+    assert alice == {"ev-alice"}, alice
+    assert bob == {"ev-bob"}, bob
+    assert "ev-bob" not in alice and "ev-alice" not in bob
+    assert {"ev-alice", "ev-bob"} <= everyone
 
 
 class _Expr:

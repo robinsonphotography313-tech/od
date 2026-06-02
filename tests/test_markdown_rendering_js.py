@@ -92,6 +92,62 @@ def test_ordered_lists_render_as_one_unwrapped_ol(node_available):
     assert "<p>After</p>" in html
 
 
+def test_billing_chart_renders_usage_breakdown(node_available):
+    chart = {
+        "version": 1,
+        "kind": "billing-spend",
+        "title": "Model Spend by Model",
+        "subtitle": "Today",
+        "enabled": True,
+        "configured": True,
+        "total": 0.65,
+        "total_display": "$0.65",
+        "projected": 0.65,
+        "projected_display": "$0.65",
+        "source_note": "Usage ledger estimates",
+        "usage": {
+            "events": 2,
+            "input_tokens": 30,
+            "output_tokens": 12,
+            "total_tokens": 42,
+            "known_cost_events": 1,
+            "unknown_cost_events": 1,
+            "source_label": "Usage ledger",
+        },
+        "accounts": [
+            {
+                "label": "gpt-4o",
+                "provider_label": "Local usage",
+                "amount": 0.65,
+                "display": "$0.65",
+                "ok": True,
+                "source_label": "Usage estimate",
+                "usage": {
+                    "events": 2,
+                    "input_tokens": 30,
+                    "output_tokens": 12,
+                    "total_tokens": 42,
+                    "known_cost_events": 1,
+                    "unknown_cost_events": 1,
+                },
+            }
+        ],
+        "history": [],
+    }
+
+    html = _run_markdown_case("```billing-chart\n" + json.dumps(chart) + "\n```")
+
+    assert "Model Spend by Model" in html
+    assert "Usage ledger estimates" in html
+    assert "Usage estimate" in html
+    assert "Tokens" in html
+    assert "Calls" in html
+    assert "gpt-4o" in html
+    assert "42 tokens" in html
+    assert "2 calls" in html
+    assert "1 unpriced" in html
+
+
 def test_table_separator_row_not_rendered_as_data(node_available):
     html = _run_markdown_case("| A | B |\n|---|---|\n| 1 | 2 |")
 

@@ -31,6 +31,9 @@ from routes.model_routes import (
     _curate_models,
     _is_chat_model,
     _classify_endpoint,
+    _match_pricing_provider,
+    _model_pricing_for_endpoint,
+    _model_pricing_map,
     _probe_endpoint,
     _truthy,
     _speech_settings_using_endpoint,
@@ -298,6 +301,29 @@ class TestClassifyEndpoint:
 
     def test_malformed_url(self):
         assert _classify_endpoint("not-a-url") == "api"
+
+
+# ── provider pricing ──
+
+class TestModelPricing:
+    def test_matches_digitalocean_inference_endpoint(self):
+        assert _match_pricing_provider("https://inference.do-ai.run/v1") == "digitalocean"
+
+    def test_unknown_endpoint_has_no_pricing_provider(self):
+        assert _match_pricing_provider("https://api.openai.com/v1") is None
+
+    def test_digitalocean_qwen_price_metadata(self):
+        pricing = _model_pricing_for_endpoint("https://inference.do-ai.run/v1", "qwen3-coder-flash")
+        assert pricing is not None
+        assert pricing["provider"] == "digitalocean"
+        assert pricing["currency"] == "USD"
+        assert pricing["unit"] == "1M tokens"
+        assert pricing["input_usd_per_unit"] == 0.45
+        assert pricing["output_usd_per_unit"] == 1.70
+
+    def test_unknown_model_is_omitted_from_pricing_map(self):
+        pricing = _model_pricing_map("https://inference.do-ai.run/v1", ["qwen3-coder-flash", "router:general"])
+        assert set(pricing) == {"qwen3-coder-flash"}
 
 
 # ── setup probing ──

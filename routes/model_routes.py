@@ -210,6 +210,158 @@ def _rewrite_loopback_for_docker(base_url: str, *, container_local: bool = False
     return urlunparse(parsed._replace(netloc=netloc))
 
 
+_DIGITALOCEAN_PRICING_URL = "https://docs.digitalocean.com/products/inference/details/pricing/"
+
+
+def _io_price(input_usd: float, output_usd: float, note: Optional[str] = None) -> Dict[str, Any]:
+    data: Dict[str, Any] = {
+        "currency": "USD",
+        "unit": "1M tokens",
+        "input_usd_per_unit": input_usd,
+        "output_usd_per_unit": output_usd,
+        "source": "DigitalOcean Inference pricing",
+        "source_url": _DIGITALOCEAN_PRICING_URL,
+    }
+    if note:
+        data["note"] = note
+    return data
+
+
+def _input_price(input_usd: float, unit: str = "1M input tokens") -> Dict[str, Any]:
+    return {
+        "currency": "USD",
+        "unit": unit,
+        "input_usd_per_unit": input_usd,
+        "source": "DigitalOcean Inference pricing",
+        "source_url": _DIGITALOCEAN_PRICING_URL,
+    }
+
+
+def _unit_price(price_usd: float, unit: str) -> Dict[str, Any]:
+    return {
+        "currency": "USD",
+        "unit": unit,
+        "price_usd_per_unit": price_usd,
+        "source": "DigitalOcean Inference pricing",
+        "source_url": _DIGITALOCEAN_PRICING_URL,
+    }
+
+
+# DigitalOcean's /v1/models endpoint does not expose price metadata. Keep this
+# catalog provider-scoped so other cloud providers can be added independently.
+_DIGITALOCEAN_MODEL_PRICING: Dict[str, Dict[str, Any]] = {
+    # Anthropic commercial models billed through DigitalOcean Inference.
+    "anthropic-claude-4.6-sonnet": _io_price(3.00, 15.00, "Prompts over 200K tokens have higher rates."),
+    "anthropic-claude-4.5-sonnet": _io_price(3.00, 15.00, "Prompts over 200K tokens have higher rates."),
+    "anthropic-claude-sonnet-4": _io_price(3.00, 15.00, "Prompts over 200K tokens have higher rates."),
+    "anthropic-claude-haiku-4.5": _io_price(1.00, 5.00),
+    "anthropic-claude-opus-4.8": _io_price(5.00, 25.00),
+    "anthropic-claude-opus-4.7": _io_price(5.00, 25.00),
+    "anthropic-claude-opus-4.6": _io_price(5.00, 25.00, "Prompts over 200K tokens have higher rates."),
+    "anthropic-claude-opus-4.5": _io_price(5.00, 25.00),
+    "anthropic-claude-4.1-opus": _io_price(15.00, 75.00),
+    "anthropic-claude-opus-4": _io_price(15.00, 75.00),
+
+    # DigitalOcean-hosted and third-party models exposed by the DO endpoint.
+    "arcee-trinity-large-thinking": _io_price(0.25, 0.90),
+    "alibaba-qwen3-32b": _io_price(0.25, 0.55),
+    "qwen3-coder-flash": _io_price(0.45, 1.70),
+    "qwen3.5-397b-a17b": _io_price(0.55, 3.50),
+    "qwen3-tts-voicedesign": _unit_price(20.00, "1M character tokens"),
+    "wan2.2-t2v-a14b": _unit_price(0.60, "1M video tokens"),
+    "wan2-2-t2v-a14b": _unit_price(0.60, "1M video tokens"),
+    "deepseek-r1-distill-llama-70b": _io_price(0.99, 0.99),
+    "deepseek-v4-pro": _io_price(1.74, 3.48),
+    "deepseek-4-flash": _io_price(0.14, 0.28),
+    "deepseek-3.2": _io_price(0.50, 1.60),
+    "gemma-4-31B-it": _io_price(0.18, 0.50),
+    "minimax-m2.5": _io_price(0.30, 1.20, "30% lower during DigitalOcean off-peak hours."),
+    "kimi-k2.5": _io_price(0.50, 2.70, "30% lower during DigitalOcean off-peak hours."),
+    "kimi-k2.6": _io_price(0.95, 4.00),
+    "llama3.3-70b-instruct": _io_price(0.65, 0.65),
+    "llama-4-maverick": _io_price(0.25, 0.87),
+    "mistral-3-14B": _io_price(0.20, 0.20),
+    "nvidia-nemotron-3-super-120b": _io_price(0.30, 0.65),
+    "nemotron-3-nano-omni": _io_price(0.50, 0.90),
+    "nemotron-nano-12b-v2-vl": _io_price(0.20, 0.60),
+    "stable-diffusion-3.5-large": _unit_price(0.08, "1M image tokens"),
+    "glm-5": _io_price(1.00, 3.20),
+
+    # OpenAI commercial models billed through DigitalOcean Inference.
+    "openai-gpt-oss-120b": _io_price(0.10, 0.70),
+    "openai-gpt-oss-20b": _io_price(0.05, 0.45),
+    "openai-gpt-5.4": _io_price(2.50, 15.00),
+    "openai-gpt-5.4-mini": _io_price(0.75, 4.50),
+    "openai-gpt-5.4-nano": _io_price(0.20, 1.25),
+    "openai-gpt-5.4-pro": _io_price(30.00, 180.00),
+    "openai-gpt-5.3-codex": _io_price(1.75, 14.00),
+    "openai-gpt-5.2": _io_price(1.75, 14.00),
+    "openai-gpt-5-2-pro": _io_price(21.00, 168.00),
+    "openai-gpt-5.2-pro": _io_price(21.00, 168.00),
+    "openai-gpt-5.1-codex-max": _io_price(1.25, 10.00),
+    "openai-gpt-5": _io_price(1.25, 10.00),
+    "openai-gpt-5-mini": _io_price(0.25, 2.00),
+    "openai-gpt-5-nano": _io_price(0.05, 0.40),
+    "openai-gpt-4.1": _io_price(2.00, 8.00),
+    "openai-gpt-4o": _io_price(2.50, 10.00),
+    "openai-gpt-4o-mini": _io_price(0.15, 0.60),
+    "openai-o1": _io_price(15.00, 60.00),
+    "openai-o3": _io_price(2.00, 8.00),
+    "openai-o3-mini": _io_price(1.10, 4.40),
+    "openai-gpt-image-1": _io_price(5.00, 40.00),
+    "openai-gpt-image-1.5": _io_price(5.00, 10.00),
+
+    # Knowledge-base embeddings and reranking.
+    "all-mini-lm-l6-v2": _input_price(0.009),
+    "multi-qa-mpnet-base-dot-v1": _input_price(0.009),
+    "gte-large-en-v1.5": _input_price(0.09),
+    "qwen3-embedding-0.6b": _input_price(0.04),
+    "bge-m3": _input_price(0.02),
+    "e5-large-v2": _input_price(0.02),
+    "bge-reranker-v2-m3": _unit_price(0.01, "1M reranking tokens"),
+}
+
+
+_MODEL_PRICING_BY_PROVIDER: Dict[str, Dict[str, Dict[str, Any]]] = {
+    "digitalocean": _DIGITALOCEAN_MODEL_PRICING,
+}
+
+
+_URL_TO_PRICING_PROVIDER = {
+    "inference.do-ai.run": "digitalocean",
+}
+
+
+def _match_pricing_provider(base_url: str) -> Optional[str]:
+    base = (base_url or "").lower()
+    host = (urlparse(base).hostname or "").lower()
+    for substring, provider in _URL_TO_PRICING_PROVIDER.items():
+        if substring in base or substring in host:
+            return provider
+    return None
+
+
+def _model_pricing_for_endpoint(base_url: str, model_id: str) -> Optional[Dict[str, Any]]:
+    provider = _match_pricing_provider(base_url)
+    if not provider:
+        return None
+    pricing = (_MODEL_PRICING_BY_PROVIDER.get(provider) or {}).get(model_id)
+    if not pricing:
+        return None
+    data = dict(pricing)
+    data["provider"] = provider
+    return data
+
+
+def _model_pricing_map(base_url: str, model_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    pricing: Dict[str, Dict[str, Any]] = {}
+    for model_id in model_ids:
+        item = _model_pricing_for_endpoint(base_url, model_id)
+        if item:
+            pricing[model_id] = item
+    return pricing
+
+
 # ── Curated model lists per provider ──
 # For cloud providers that return 100+ models, only show these by default.
 # A model ID matches if it starts with or equals a curated entry.
@@ -771,6 +923,7 @@ def setup_model_routes(model_discovery):
             if model_ids:
                 curated_key = _match_provider_curated(base, None)
                 curated, extra = _curate_models(model_ids, curated_key)
+                model_pricing = _model_pricing_map(base, model_ids)
                 items.append({
                     "host": "custom",
                     "port": 0,
@@ -779,6 +932,7 @@ def setup_model_routes(model_discovery):
                     "models_display": [mid.split("/")[-1] for mid in curated],
                     "models_extra": extra,
                     "models_extra_display": [mid.split("/")[-1] for mid in extra],
+                    "model_pricing": model_pricing,
                     "endpoint_id": ep.id,
                     "endpoint_name": ep.name,
                     "category": category,
