@@ -35,6 +35,18 @@ logger = logging.getLogger(__name__)
 # events still come through via RRULE expansion on the frontend.
 _LOOKBACK_DAYS = 90
 _LOOKAHEAD_DAYS = 365
+_CALDAV_TIMEOUT_SECONDS = 30
+
+
+def _event_etag(obj) -> str:
+    """Best-effort ETag extraction from python-caldav resources."""
+    try:
+        etag = getattr(obj, "etag", None)
+        if callable(etag):
+            etag = etag()
+        return str(etag or "")
+    except Exception:
+        return ""
 
 
 def _stable_cal_id(remote_url: str) -> str:
@@ -56,6 +68,84 @@ def _to_utc_naive(dt):
     return datetime(dt.year, dt.month, dt.day), True
 
 
+def _event_dt_for_ical(dt: datetime, all_day: bool, is_utc: bool):
+    if all_day:
+        return date(dt.year, dt.month, dt.day)
+    if is_utc:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _event_to_ical(ev) -> str:
+    """Build a minimal standards-compliant VCALENDAR for a local event row."""
+    from icalendar import Calendar as iCal, Event as iEvent, vRecur
+
+    cal = iCal()
+    cal.add("prodid", "-//Odysseus//Calendar//EN")
+    cal.add("version", "2.0")
+
+    comp = iEvent()
+    comp.add("uid", ev.uid)
+    comp.add("dtstamp", datetime.now(timezone.utc))
+    comp.add("summary", ev.summary or "")
+    comp.add("dtstart", _event_dt_for_ical(ev.dtstart, bool(ev.all_day), bool(ev.is_utc)))
+    comp.add("dtend", _event_dt_for_ical(ev.dtend, bool(ev.all_day), bool(ev.is_utc)))
+    if ev.description:
+        comp.add("description", ev.description)
+    if ev.location:
+        comp.add("location", ev.location)
+    if ev.status:
+        comp.add("status", ev.status.upper())
+    if ev.rrule:
+        try:
+            comp.add("rrule", vRecur.from_ical(ev.rrule))
+        except Exception:
+            logger.warning("Skipping invalid RRULE for CalDAV push uid=%s", ev.uid)
+
+    cal.add_component(comp)
+    return cal.to_ical().decode("utf-8")
+
+
+def _load_caldav_config(owner: str) -> tuple[str, str, str]:
+    from routes.prefs_routes import _load_for_user
+
+    cfg = (_load_for_user(owner) or {}).get("caldav", {}) or {}
+    url = (cfg.get("url") or "").strip()
+    user = (cfg.get("username") or "").strip()
+    pw = cfg.get("password") or ""
+    if not (url and user and pw):
+        raise RuntimeError("CalDAV is not configured")
+    return url, user, pw
+
+
+def _discover_calendars(client, url: str):
+    from caldav.lib.error import AuthorizationError, NotFoundError
+
+    try:
+        principal = client.principal()
+        calendars = principal.calendars()
+    except (AuthorizationError, NotFoundError):
+        raise
+    except Exception:
+        calendars = []
+    if calendars:
+        return calendars
+    return [client.calendar(url=url)]
+
+
+def _remote_calendar_for_local(client, url: str, local_cal):
+    if getattr(local_cal, "caldav_base_url", None):
+        return client.calendar(url=local_cal.caldav_base_url)
+
+    calendars = _discover_calendars(client, url)
+    for remote_cal in calendars:
+        remote_url = str(remote_cal.url)
+        if _stable_cal_id(remote_url) == local_cal.id:
+            local_cal.caldav_base_url = remote_url
+            return remote_cal
+    raise RuntimeError("Remote CalDAV calendar could not be matched")
+
+
 def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
     """The actual sync — synchronous, intended to run in a threadpool.
     Returns counts: {calendars, events, deleted, errors}."""
@@ -67,32 +157,24 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
 
     result = {"calendars": 0, "events": 0, "deleted": 0, "errors": []}
 
-    client = caldav.DAVClient(url=url, username=username, password=password)
+    client = caldav.DAVClient(
+        url=url,
+        username=username,
+        password=password,
+        timeout=_CALDAV_TIMEOUT_SECONDS,
+    )
 
     # Discovery: try principal → calendars first; if the server doesn't
     # support discovery (or the URL points directly at a calendar), fall
     # back to treating the URL as a single calendar.
-    calendars = []
     try:
-        principal = client.principal()
-        calendars = principal.calendars()
+        calendars = _discover_calendars(client, url)
     except (AuthorizationError, NotFoundError) as e:
         result["errors"].append(f"Discovery failed: {e}")
         return result
     except Exception as e:
-        logger.info(f"CalDAV principal discovery failed, trying URL as calendar: {e}")
-        try:
-            calendars = [client.calendar(url=url)]
-        except Exception as e2:
-            result["errors"].append(f"Could not open URL as calendar: {e2}")
-            return result
-
-    if not calendars:
-        try:
-            calendars = [client.calendar(url=url)]
-        except Exception as e:
-            result["errors"].append(f"No calendars and URL fallback failed: {e}")
-            return result
+        result["errors"].append(f"Could not open CalDAV calendars: {e}")
+        return result
 
     start = datetime.utcnow() - timedelta(days=_LOOKBACK_DAYS)
     end = datetime.utcnow() + timedelta(days=_LOOKAHEAD_DAYS)
@@ -116,6 +198,7 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
                         name=display_name,
                         color="#5b8abf",
                         source="caldav",
+                        caldav_base_url=remote_url,
                     )
                     db.add(local_cal)
                     db.commit()
@@ -124,6 +207,9 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
                     # remotely; preserve any local color override.
                     if local_cal.name != display_name:
                         local_cal.name = display_name
+                    if local_cal.caldav_base_url != remote_url:
+                        local_cal.caldav_base_url = remote_url
+                    if db.is_modified(local_cal):
                         db.commit()
                 result["calendars"] += 1
 
@@ -190,6 +276,9 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
                             CalendarEvent.uid == uid_val,
                         ).first()
                         if existing:
+                            if existing.caldav_sync_pending in {"create", "update"}:
+                                result["events"] += 1
+                                continue
                             existing.calendar_id = local_cal.id
                             existing.summary = summary
                             existing.description = description
@@ -199,6 +288,9 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
                             existing.all_day = all_day
                             existing.is_utc = row_is_utc
                             existing.rrule = rrule
+                            existing.remote_href = str(getattr(obj, "url", "") or "") or None
+                            existing.remote_etag = _event_etag(obj) or None
+                            existing.caldav_sync_pending = None
                         else:
                             new_ev = CalendarEvent(
                                 uid=uid_val,
@@ -211,6 +303,8 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
                                 all_day=all_day,
                                 is_utc=row_is_utc,
                                 rrule=rrule,
+                                remote_href=str(getattr(obj, "url", "") or "") or None,
+                                remote_etag=_event_etag(obj) or None,
                             )
                             db.add(new_ev)
                             pending[uid_val] = new_ev
@@ -224,6 +318,8 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
                     CalendarEvent.calendar_id == local_cal.id,
                     CalendarEvent.dtstart >= start,
                     CalendarEvent.dtstart <= end,
+                    CalendarEvent.remote_href.isnot(None),
+                    CalendarEvent.caldav_sync_pending.is_(None),
                     ~CalendarEvent.uid.in_(seen_uids) if seen_uids else CalendarEvent.uid.isnot(None),
                 ).all()
                 for ev in stale:
@@ -237,6 +333,182 @@ def _sync_blocking(owner: str, url: str, username: str, password: str) -> dict:
     finally:
         db.close()
 
+    return result
+
+
+def _push_create_or_update_blocking(owner: str, uid: str) -> dict:
+    """Push one local event to its remote CalDAV calendar."""
+    import caldav
+    from caldav.lib.error import NotFoundError
+    from core.database import CalendarCal, CalendarEvent, SessionLocal
+
+    url, username, password = _load_caldav_config(owner)
+    db = SessionLocal()
+    try:
+        ev = (
+            db.query(CalendarEvent)
+            .join(CalendarCal)
+            .filter(CalendarEvent.uid == uid, CalendarCal.owner == owner)
+            .first()
+        )
+        if not ev:
+            raise RuntimeError("Event not found")
+        local_cal = ev.calendar
+        if not local_cal or local_cal.source != "caldav":
+            return {"ok": True, "skipped": True}
+
+        client = caldav.DAVClient(
+            url=url,
+            username=username,
+            password=password,
+            timeout=_CALDAV_TIMEOUT_SECONDS,
+        )
+        remote_cal = _remote_calendar_for_local(client, url, local_cal)
+        ical = _event_to_ical(ev)
+
+        obj = None
+        if ev.remote_href:
+            try:
+                obj = caldav.Event(
+                    client=client,
+                    url=ev.remote_href,
+                    data=ical,
+                    parent=remote_cal,
+                )
+                obj = obj.save(no_create=True, only_this_recurrence=None)
+            except NotFoundError:
+                logger.info("CalDAV remote event missing; recreating uid=%s", uid)
+                obj = None
+
+        if obj is None:
+            # Odysseus generates fresh UUID-style UIDs for local creates.
+            # Avoid no_overwrite=True here: python-caldav implements it by
+            # doing a UID REPORT search before the PUT, which is slow enough
+            # to time out against Google CalDAV in live smoke tests.
+            obj = remote_cal.add_event(ical)
+
+        ev.remote_href = str(getattr(obj, "url", "") or "") or ev.remote_href
+        ev.remote_etag = _event_etag(obj) or ev.remote_etag
+        ev.caldav_sync_pending = None
+        db.commit()
+        return {"ok": True, "uid": uid, "remote_href": ev.remote_href, "remote_etag": ev.remote_etag}
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _push_delete_blocking(owner: str, uid: str) -> dict:
+    """Delete one remote CalDAV event if we know its resource URL."""
+    import caldav
+    from caldav.lib.error import NotFoundError
+    from core.database import CalendarCal, CalendarDeletedEvent, CalendarEvent, SessionLocal
+
+    url, username, password = _load_caldav_config(owner)
+    db = SessionLocal()
+    try:
+        ev = (
+            db.query(CalendarEvent)
+            .join(CalendarCal)
+            .filter(CalendarEvent.uid == uid, CalendarCal.owner == owner)
+            .first()
+        )
+        tombstone = None
+        if ev:
+            local_cal = ev.calendar
+            remote_href = ev.remote_href
+            caldav_base_url = getattr(local_cal, "caldav_base_url", None)
+            if not local_cal or local_cal.source != "caldav" or not remote_href:
+                return {"ok": True, "skipped": True}
+        else:
+            tombstone = db.query(CalendarDeletedEvent).filter(
+                CalendarDeletedEvent.uid == uid,
+                CalendarDeletedEvent.owner == owner,
+            ).first()
+            if not tombstone or not tombstone.remote_href:
+                return {"ok": True, "skipped": True}
+            remote_href = tombstone.remote_href
+            caldav_base_url = tombstone.caldav_base_url
+
+        if not caldav_base_url:
+            return {"ok": True, "skipped": True}
+
+        client = caldav.DAVClient(
+            url=url,
+            username=username,
+            password=password,
+            timeout=_CALDAV_TIMEOUT_SECONDS,
+        )
+        remote_cal = client.calendar(url=caldav_base_url)
+        obj = caldav.Event(client=client, url=remote_href, parent=remote_cal)
+        try:
+            obj.delete()
+        except NotFoundError:
+            logger.info("CalDAV remote event already deleted uid=%s", uid)
+        if tombstone:
+            db.delete(tombstone)
+            db.commit()
+        return {"ok": True, "uid": uid, "remote_href": remote_href}
+    except Exception as e:
+        db.rollback()
+        tombstone = db.query(CalendarDeletedEvent).filter(
+            CalendarDeletedEvent.uid == uid,
+            CalendarDeletedEvent.owner == owner,
+        ).first()
+        if tombstone:
+            tombstone.last_error = str(e)[:500]
+            db.commit()
+        raise
+    finally:
+        db.close()
+
+
+def _push_pending_blocking(owner: str) -> dict:
+    """Retry pending/unsynced CalDAV event pushes for an owner."""
+    from core.database import CalendarCal, CalendarDeletedEvent, CalendarEvent, SessionLocal
+
+    result = {"events": 0, "errors": []}
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(CalendarEvent.uid)
+            .join(CalendarCal)
+            .filter(
+                CalendarCal.owner == owner,
+                CalendarCal.source == "caldav",
+                CalendarEvent.status != "cancelled",
+                (
+                    (CalendarEvent.caldav_sync_pending.isnot(None))
+                    | (CalendarEvent.remote_href.is_(None))
+                ),
+            )
+            .all()
+        )
+        uids = [row[0] for row in rows]
+        delete_rows = (
+            db.query(CalendarDeletedEvent.uid)
+            .filter(CalendarDeletedEvent.owner == owner)
+            .all()
+        )
+        delete_uids = [row[0] for row in delete_rows]
+    finally:
+        db.close()
+
+    for event_uid in uids:
+        try:
+            _push_create_or_update_blocking(owner, event_uid)
+            result["events"] += 1
+        except Exception as e:
+            logger.warning("CalDAV pending push failed for uid=%s: %s", event_uid, e)
+            result["errors"].append(f"{event_uid}: {str(e)[:160]}")
+    for event_uid in delete_uids:
+        try:
+            _push_delete_blocking(owner, event_uid)
+            result["events"] += 1
+        except Exception as e:
+            logger.warning("CalDAV pending delete failed for uid=%s: %s", event_uid, e)
+            result["errors"].append(f"{event_uid}: {str(e)[:160]}")
     return result
 
 
@@ -260,3 +532,37 @@ async def sync_caldav(owner: str) -> dict:
     except Exception as e:
         logger.exception("CalDAV sync raised")
         return {"calendars": 0, "events": 0, "deleted": 0, "errors": [str(e)[:200]]}
+
+
+async def push_event_create(owner: str, uid: str) -> dict:
+    return await asyncio.to_thread(_push_create_or_update_blocking, owner, uid)
+
+
+async def push_event_update(owner: str, uid: str) -> dict:
+    return await asyncio.to_thread(_push_create_or_update_blocking, owner, uid)
+
+
+async def push_event_delete(owner: str, uid: str) -> dict:
+    return await asyncio.to_thread(_push_delete_blocking, owner, uid)
+
+
+async def push_pending_events(owner: str) -> dict:
+    return await asyncio.to_thread(_push_pending_blocking, owner)
+
+
+async def sync_caldav_direction(owner: str, direction: str = "pull") -> dict:
+    direction = (direction or "pull").strip().lower()
+    if direction == "pull":
+        return await sync_caldav(owner)
+    if direction == "push":
+        return await push_pending_events(owner)
+    if direction == "both":
+        pushed = await push_pending_events(owner)
+        pulled = await sync_caldav(owner)
+        return {"push": pushed, "pull": pulled}
+    return {
+        "calendars": 0,
+        "events": 0,
+        "deleted": 0,
+        "errors": [f"Unsupported CalDAV sync direction: {direction}"],
+    }

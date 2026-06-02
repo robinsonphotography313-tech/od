@@ -36,6 +36,7 @@ for _stub in [
             m.Base = MagicMock()
             m.SessionLocal = MagicMock()
             m.CalendarCal = MagicMock()
+            m.CalendarDeletedEvent = MagicMock()
             m.CalendarEvent = MagicMock()
             m.Document = MagicMock()
             m.DocumentVersion = MagicMock()
