@@ -396,6 +396,7 @@ def _probe_single_model(base: str, api_key: str, model_id: str, timeout: int = 1
         h["Content-Type"] = "application/json"
         from src.llm_core import _uses_max_completion_tokens, _restricts_temperature
         _max_key = "max_completion_tokens" if _uses_max_completion_tokens(model_id) else "max_tokens"
+        payload = {"model": model_id, "messages": messages, _max_key: 5, "temperature": 0.0}
         payload = {"model": model_id, "messages": messages, _max_key: 5}
         # Reasoning models (o1/o3/o4/gpt-5) reject an explicit temperature, so a
         # probe that hardcodes one falsely reports a working endpoint as failing.
@@ -456,6 +457,20 @@ def _classify_endpoint(base_url: str) -> str:
     return "api"
 
 
+def _get_probe_timeout(endpoint_class: str) -> float:
+    """Return the appropriate probe timeout based on endpoint classification.
+
+    Local endpoints (Ollama, vLLM, etc.) get a fast timeout.
+    Cloud/API endpoints (OpenAI, Anthropic, etc.) get a longer timeout
+    to accommodate proxies and slow connections.
+    """
+    from src.settings import load_settings
+    settings = load_settings()
+    if endpoint_class == "local":
+        return float(settings.get("model_probe_timeout_local", 1.5))
+    return float(settings.get("model_probe_timeout_cloud", 5.0))
+
+
 
 def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> List[str]:
     """Probe a base URL's /models endpoint and return list of model IDs.
@@ -474,6 +489,13 @@ def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> Lis
             data = r.json()
             models = [m.get("id") for m in (data.get("data") or []) if m.get("id")]
             if models:
+                # Z.AI coding plan omits some working models from /models;
+                # append curated-only entries for that endpoint only.
+                if _host_match(base, "z.ai") and "/api/coding" in (urlparse(base).path or ""):
+                    _ck = _match_provider_curated(base, None)
+                    for _e in _PROVIDER_CURATED.get(_ck, []):
+                        if _e not in set(models) and not any(m.startswith(_e) for m in models):
+                            models.append(_e)
                 return models
         except httpx.HTTPStatusError as e:
             if api_key:
@@ -499,13 +521,6 @@ def _probe_endpoint(base_url: str, api_key: str = None, timeout: int = 5) -> Lis
         if not models:
             models = [m.get("name") or m.get("model") for m in (data.get("models") or []) if m.get("name") or m.get("model")]
         if models:
-            # Z.AI coding plan omits some working models from /models;
-            # append curated-only entries for that endpoint only.
-            if _host_match(base, "z.ai") and "/api/coding" in (urlparse(base).path or ""):
-                _ck = _match_provider_curated(base, None)
-                for _e in _PROVIDER_CURATED.get(_ck, []):
-                    if _e not in set(models) and not any(m.startswith(_e) for m in models):
-                        models.append(_e)
             return models
     except httpx.HTTPStatusError as e:
         if api_key:
@@ -693,8 +708,10 @@ def setup_model_routes(model_discovery):
 
                     def _probe_one(ep):
                         base = _normalize_base(ep.base_url)
+                        category = _classify_endpoint(base)
+                        timeout = _get_probe_timeout(category)
                         try:
-                            ids = _probe_endpoint(base, ep.api_key, timeout=2)
+                            ids = _probe_endpoint(base, ep.api_key, timeout=timeout)
                             return ep, ids, None
                         except Exception as e:
                             return ep, None, e
@@ -880,7 +897,8 @@ def setup_model_routes(model_discovery):
         async def _probe_one(ep_id: str, base: str, api_key: Optional[str]) -> Dict[str, Any]:
             t0 = _time.time()
             try:
-                models = _probe_endpoint(base, api_key, timeout=2.5)
+                # For probe-local, we're already filtering to local endpoints only
+                models = _probe_endpoint(base, api_key, timeout=1.5)
                 lat = round((_time.time() - t0) * 1000)
                 return {
                     "alive": bool(models),
@@ -918,18 +936,21 @@ def setup_model_routes(model_discovery):
         for ep in endpoints:
             base = _normalize_base(ep.base_url)
             provider = _detect_provider(base)
+            category = _classify_endpoint(base)
+            timeout = _get_probe_timeout(category)
             entry = {
                 "id": ep.id,
                 "name": ep.name,
                 "base_url": base,
                 "provider": provider,
-                "category": _classify_endpoint(base),
+                "category": category,
+                "timeout": timeout,
             }
             if provider == "anthropic":
                 # Anthropic has no /models endpoint; just check connectivity
                 try:
                     t0 = _time.time()
-                    r = httpx.get(base.rstrip("/"), timeout=5)
+                    r = httpx.get(base.rstrip("/"), timeout=timeout)
                     entry["latency_ms"] = round((_time.time() - t0) * 1000)
                     entry["status"] = "online"
                     entry["model_count"] = len(ANTHROPIC_MODELS)
@@ -943,7 +964,7 @@ def setup_model_routes(model_discovery):
                 headers = build_headers(ep.api_key, base)
                 try:
                     t0 = _time.time()
-                    r = httpx.get(url, headers=headers, timeout=5)
+                    r = httpx.get(url, headers=headers, timeout=timeout)
                     entry["latency_ms"] = round((_time.time() - t0) * 1000)
                     r.raise_for_status()
                     data = r.json()
@@ -1127,7 +1148,9 @@ def setup_model_routes(model_discovery):
                 status = "online" if all_models else "offline"
                 ping = None
                 if not all_models and r.is_enabled:
-                    ping = _ping_endpoint(r.base_url, r.api_key, timeout=1.0)
+                    category = _classify_endpoint(r.base_url)
+                    timeout = _get_probe_timeout(category)
+                    ping = _ping_endpoint(r.base_url, r.api_key, timeout=timeout)
                     if ping.get("reachable"):
                         status = "empty"
                 results.append({
@@ -1211,8 +1234,9 @@ def setup_model_routes(model_discovery):
         finally:
             _db_dedup.close()
 
-        # Quick model list fetch (1s timeout — if endpoint is slow, it'll update on next refresh)
-        _probe_timeout = 3 if (":11434" in base_url or "ollama" in base_url.lower()) else 1
+        # Quick model list fetch with timeout based on endpoint classification
+        category = _classify_endpoint(base_url)
+        _probe_timeout = _get_probe_timeout(category)
         model_ids = _probe_endpoint(base_url, api_key.strip() or None, timeout=_probe_timeout) if should_probe else []
         ping = {"reachable": False, "error": None}
         if should_probe and not model_ids:
@@ -1283,8 +1307,8 @@ def setup_model_routes(model_discovery):
             raise HTTPException(400, "Base URL is required")
         from src.endpoint_resolver import resolve_url
         base_url = resolve_url(base_url)
-        base_url = _rewrite_loopback_for_docker(base_url)
-        probe_timeout = 3 if (":11434" in base_url or "ollama" in base_url.lower()) else 2
+        category = _classify_endpoint(base_url)
+        probe_timeout = _get_probe_timeout(category)
         models = _probe_endpoint(base_url, api_key.strip() or None, timeout=probe_timeout)
         ping = {"reachable": True, "error": None} if models else _ping_endpoint(base_url, api_key.strip() or None, timeout=probe_timeout)
         return {
@@ -1361,7 +1385,9 @@ def setup_model_routes(model_discovery):
                 except Exception:
                     pass
             # Try live probe, fall back to cached
-            all_models = _probe_endpoint(ep.base_url, ep.api_key, timeout=3)
+            category = _classify_endpoint(ep.base_url)
+            timeout = _get_probe_timeout(category)
+            all_models = _probe_endpoint(ep.base_url, ep.api_key, timeout=timeout)
             if all_models:
                 ep.cached_models = json.dumps(all_models)
                 db.commit()
@@ -1496,9 +1522,9 @@ def setup_model_routes(model_discovery):
             chat_url = build_chat_url(base)
             if not model and getattr(ep, "cached_models", None):
                 try:
-                    visible = _visible_models(ep.cached_models, getattr(ep, "hidden_models", None))
-                    if visible:
-                        model = visible[0]
+                    models = _json.loads(ep.cached_models) if isinstance(ep.cached_models, str) else ep.cached_models
+                    if models:
+                        model = models[0]
                 except Exception:
                     pass
             return {"endpoint_id": ep.id, "endpoint_url": chat_url, "model": model}
@@ -1564,30 +1590,43 @@ def setup_model_routes(model_discovery):
         finally:
             db.close()
 
+    # ── Settings fields that store an endpoint ID ──
+    _EP_SETTING_FIELDS = {
+        "default_endpoint_id":  ("default_model",  "Default Model"),
+        "utility_endpoint_id":  ("utility_model",   "Utility Model"),
+        "research_endpoint_id": ("research_model",  "Deep Research"),
+        "task_endpoint_id":     ("task_model",       "Background Tasks"),
+    }
+
     def _settings_using_endpoint(ep_id: str) -> list:
         """Return human-readable labels for settings that reference this endpoint."""
-        return _endpoint_settings_using_endpoint(_load_settings(), ep_id, include_speech=True)
+        settings = _load_settings()
+        affected = []
+        for ep_key, (_, label) in _EP_SETTING_FIELDS.items():
+            if (settings.get(ep_key) or "") == ep_id:
+                affected.append(label)
+        tts_prov = settings.get("tts_provider") or ""
+        if tts_prov == f"endpoint:{ep_id}":
+            affected.append("Text to Speech")
+        return affected
 
     def _clear_settings_for_endpoint(ep_id: str) -> list:
         """Clear all settings that reference this endpoint. Returns list of cleared labels."""
         settings = _load_settings()
-        cleared = _clear_endpoint_settings_for_endpoint(settings, ep_id, include_speech=True)
+        cleared = []
+        for ep_key, (model_key, label) in _EP_SETTING_FIELDS.items():
+            if (settings.get(ep_key) or "") == ep_id:
+                settings[ep_key] = ""
+                settings[model_key] = ""
+                cleared.append(label)
+        tts_prov = settings.get("tts_provider") or ""
+        if tts_prov == f"endpoint:{ep_id}":
+            settings["tts_provider"] = "disabled"
+            settings["tts_model"] = "tts-1"
+            cleared.append("Text to Speech")
         if cleared:
             _save_settings(settings)
         return cleared
-
-    def _clear_user_prefs_for_endpoint(ep_id: str) -> int:
-        """Clear per-user endpoint selections and fallback chains."""
-        try:
-            from routes.prefs_routes import _load as _load_prefs, _save as _save_prefs
-            all_prefs = _load_prefs()
-            cleared_users = _clear_user_pref_endpoint_refs(all_prefs, ep_id)
-            if cleared_users:
-                _save_prefs(all_prefs)
-            return cleared_users
-        except Exception as e:
-            logger.warning("Failed to clear user prefs for endpoint %s: %s", ep_id, e)
-            return 0
 
     def _session_uses_endpoint_url(session_url: str, base_url: str) -> bool:
         if not session_url or not base_url:
@@ -1653,7 +1692,6 @@ def setup_model_routes(model_discovery):
                 raise HTTPException(404, "Endpoint not found")
             # Clean up any settings that reference this endpoint
             cleared = _clear_settings_for_endpoint(ep_id)
-            cleared_user_preferences = _clear_user_prefs_for_endpoint(ep_id)
             cleared_sessions = _clear_sessions_for_endpoint(db, ep.base_url)
             cleared_loaded_sessions = _clear_loaded_sessions_for_endpoint(ep.base_url)
             db.delete(ep)
@@ -1663,7 +1701,6 @@ def setup_model_routes(model_discovery):
             return {
                 "deleted": True,
                 "cleared_settings": cleared,
-                "cleared_user_preferences": cleared_user_preferences,
                 "cleared_sessions": cleared_sessions,
                 "cleared_loaded_sessions": cleared_loaded_sessions,
             }

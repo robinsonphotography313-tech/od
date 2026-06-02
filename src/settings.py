@@ -86,6 +86,10 @@ DEFAULT_SETTINGS = {
     "research_max_tokens": 16384,
     "research_extraction_timeout_seconds": 90,
     "research_extraction_concurrency": 3,
+    # Model probe timeouts in seconds. Local/Ollama endpoints are probed
+    # quickly; cloud/API endpoints get more time for proxies and slow connections.
+    "model_probe_timeout_local": 1.5,
+    "model_probe_timeout_cloud": 5.0,
     # Hard wall-clock cap on a single deep-research run. The previous 600s
     # (10 min) default cut off slow local / edge LLMs mid-synthesis; 1800s
     # (30 min) is comfortable for most local setups while still bounding
