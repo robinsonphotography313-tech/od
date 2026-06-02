@@ -1,6 +1,6 @@
 services:
   odysseus:
-    build: .
+    image: ghcr.io/pewdiepie-archdaemon/odysseus:latest
     ports:
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-7000}:7000"
     volumes:
