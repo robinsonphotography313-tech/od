@@ -112,6 +112,22 @@ expose this port directly to the public internet. To build a clickable app wrapp
 ./build-macos-app.sh
 ```
 
+### Nix Flake (Alternative installation method)
+This Nix Flake provides a 100% reproducible, blazingly fast development environment that works universally across all systems via the Nix package manager (Linux, macOS, and Windows via WSL2).
+
+**Prerequisites:**
+1. **Install Nix:** Open your terminal and run the official multi-user installer (Windows needs to have WSL2 installed):
+    ```bash
+    sh <(curl -L https://nixos.org/nix/install) --daemon
+    ```
+2. **Clone the repository and enter the environment:**
+    ```bash
+    git clone https://github.com/pewdiepie-archdaemon/odysseus.git
+    cd odysseus
+    nix develop
+    ```
+*Note: by running these commands everything will be setup automatically. When you get your generated password copy it and then press enter. The services will start automatically! You can also quit your terminal if you want to and the application will still run! You should also never change the `flake.lock` file! To update run: nix flake update*
+
 <details>
 <summary>Cookbook, GPU, Ollama, and troubleshooting notes</summary>
 
