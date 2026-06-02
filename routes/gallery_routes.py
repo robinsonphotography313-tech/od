@@ -21,6 +21,19 @@ from routes.gallery_helpers import (
 logger = logging.getLogger(__name__)
 
 
+def _current_user_is_admin(request: Request, user: str | None) -> bool:
+    if not user:
+        return False
+    auth_mgr = getattr(request.app.state, "auth_manager", None)
+    is_admin = getattr(auth_mgr, "is_admin", None)
+    if not callable(is_admin):
+        return False
+    try:
+        return bool(is_admin(user))
+    except Exception:
+        return False
+
+
 def _sanitize_gallery_filename(filename: str) -> str:
     """Return a local filename safe to join under generated_images."""
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename or "").name)[:128]
@@ -964,10 +977,16 @@ def setup_gallery_routes() -> APIRouter:
                 q = db.query(ModelEndpoint)
                 if user:
                     q = owner_filter(q, ModelEndpoint, user)
+                matched_ep = None
                 for ep in q.all():
                     if _norm_url(ep.base_url) == _target:
-                        api_key = ep.api_key
+                        matched_ep = ep
                         break
+                if matched_ep is not None:
+                    base = (matched_ep.base_url or base).rstrip("/")
+                    api_key = matched_ep.api_key
+                elif user and not _current_user_is_admin(request, user):
+                    raise HTTPException(403, "Choose a registered image endpoint")
             finally:
                 db.close()
 
@@ -1153,10 +1172,16 @@ def setup_gallery_routes() -> APIRouter:
                 q = db.query(ModelEndpoint)
                 if user:
                     q = owner_filter(q, ModelEndpoint, user)
+                matched_ep = None
                 for ep in q.all():
                     if ep.base_url.rstrip("/").removesuffix("/v1").rstrip("/") == base.rstrip("/").removesuffix("/v1").rstrip("/"):
-                        api_key = ep.api_key
+                        matched_ep = ep
                         break
+                if matched_ep is not None:
+                    base = (matched_ep.base_url or base).rstrip("/")
+                    api_key = matched_ep.api_key
+                elif user and not _current_user_is_admin(request, user):
+                    raise HTTPException(403, "Choose a registered image endpoint")
             finally:
                 db.close()
 
