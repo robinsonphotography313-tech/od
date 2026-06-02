@@ -229,6 +229,106 @@ def _recover_empty_session_model(sess, session_id: str, owner: str | None = None
         db.close()
 
 
+class _GitHubState:
+    """Single-query snapshot of the GitHub integration row for a user.
+
+    Every per-turn helper (is_active, write_active, briefing, confirm, notif)
+    was previously its own function doing its own DB query. That's 4-5
+    round-trips per chat message when GitHub is on. This class loads the row
+    once and exposes the derived values as properties.
+
+    All failures (missing table, DB error, unconfigured) result in a safe
+    default (inactive, no briefing, no hint) so the chat path never breaks."""
+
+    def __init__(self, owner: str | None):
+        self._row = None
+        try:
+            from core.database import SessionLocal as _SL, GitHubIntegration as _GI
+            with _SL() as db:
+                self._row = db.query(_GI).filter_by(owner=owner or "").first()
+        except Exception:
+            pass
+
+    @property
+    def is_active(self) -> bool:
+        r = self._row
+        return bool(r and r.enabled and r.pat_encrypted)
+
+    @property
+    def write_active(self) -> bool:
+        r = self._row
+        return bool(r and r.enabled and r.pat_encrypted and r.write_enabled)
+
+    @property
+    def briefing(self) -> str | None:
+        r = self._row
+        if not r or not r.enabled or not r.briefing:
+            return None
+        try:
+            from routes.github_routes import strip_briefing_prompts
+            return strip_briefing_prompts(r.briefing) or None
+        except Exception:
+            return None
+
+    @property
+    def confirm_instruction(self) -> str | None:
+        r = self._row
+        if not r or not r.enabled:
+            return None
+        if getattr(r, "confirm_before_write", True):
+            return (
+                "IMPORTANT: Before taking ANY write action on GitHub (posting "
+                "comments, opening or editing PRs, pushing commits, closing "
+                "issues, marking notifications read), describe exactly what you "
+                "intend to do and wait for the user's explicit confirmation "
+                "before proceeding. Do not take write actions on your own "
+                "initiative, even if the user's request implies them."
+            )
+        return None
+
+    @property
+    def notify_enabled(self) -> bool:
+        r = self._row
+        return bool(r and r.enabled and r.notify_enabled and r.pat_encrypted)
+
+    @property
+    def _notif_cache_fresh(self) -> bool:
+        r = self._row
+        if not r or not r.last_notif_polled_at:
+            return False
+        from datetime import datetime
+        return (datetime.utcnow() - r.last_notif_polled_at).total_seconds() < 60
+
+    @property
+    def cached_notif_count(self) -> int:
+        r = self._row
+        return int(r.last_notif_count or 0) if r else 0
+
+
+async def _fetch_github_notif_hint(gh: _GitHubState) -> str | None:
+    """If the user opted into notifications and has unread ones, return a
+    one-liner telling the agent to surface the count and offer to sift through
+    them. None when notifications are off, count is zero, or anything fails."""
+    if not gh.notify_enabled:
+        return None
+    try:
+        from routes.github_routes import get_unread_notif_count
+        count = await get_unread_notif_count(gh._row.owner if gh._row else "")
+    except Exception:
+        return None
+    if count <= 0:
+        return None
+    shown = "50+" if count >= 50 else str(count)
+    plural = "" if count == 1 else "s"
+    return (
+        f"The user has {shown} unread GitHub notification{plural}. Let them know at a "
+        f"natural point in your reply and offer to sift through them (call "
+        f"gh_get_notifications to see what's actually there). Don't act on them "
+        f"unprompted: surface and offer, the user decides what to do. For unrelated "
+        f"chat this is silent context, not something to bring up every turn."
+    )
+
+
 def setup_chat_routes(
     session_manager,
     chat_handler,
@@ -376,6 +476,8 @@ def setup_chat_routes(
         preset_id = form_data.get("preset_id")
         allow_bash = form_data.get("allow_bash")
         allow_web_search = form_data.get("allow_web_search")
+        allow_github = form_data.get("allow_github")  # gates the gh_* read tool family
+        allow_github_write = form_data.get("allow_github_write")  # additionally gates gh_* write tools
         use_rag = form_data.get("use_rag")
         search_context = form_data.get("search_context")  # pre-fetched web search results (compare mode)
         compare_mode = str(form_data.get("compare_mode", "")).lower() == "true"
@@ -470,6 +572,26 @@ def setup_chat_routes(
 
         no_memory = str(form_data.get("no_memory", "")).lower() == "true"
 
+        # Per-turn extra system prompts. Features that opt in for the turn
+        # append trusted text here; build_chat_context layers it onto the
+        # preface. Empty in the base path.
+        _extra_prompts: list[str] = []
+        _gh_briefing_text: str | None = None  # saved for late re-injection
+
+        # GitHub: one DB query for all GitHub state (active, briefing, confirm,
+        # notifications). Only runs when the toggle is on for the turn.
+        _gh = None
+        if str(allow_github).lower() == "true":
+            _gh = _GitHubState(getattr(sess, "owner", None) or "")
+            if _gh.briefing:
+                _extra_prompts.append(_gh.briefing)
+                _gh_briefing_text = _gh.briefing
+            if _gh.confirm_instruction:
+                _extra_prompts.append(_gh.confirm_instruction)
+            _gh_notif = await _fetch_github_notif_hint(_gh)
+            if _gh_notif:
+                _extra_prompts.append(_gh_notif)
+
         # Build shared context (stream path uses enhanced_message for context preface)
         ctx = await build_chat_context(
             sess, request, chat_handler, chat_processor,
@@ -490,6 +612,7 @@ def setup_chat_routes(
             # manage_skills (agent mode). In plain chat or incognito the
             # index would be useless / unwanted noise.
             agent_mode=(chat_mode == "agent"),
+            extra_system_prompts=_extra_prompts or None,
         )
 
         _research_flags = {"do": do_research}  # Mutable container for generator scope
@@ -552,6 +675,31 @@ def setup_chat_routes(
         if str(allow_web_search).lower() != "true":
             disabled_tools.add("web_search")
             disabled_tools.add("web_fetch")
+
+        # GitHub: gate the read-only gh_* tool family on `allow_github` for
+        # the turn AND a server-side check that the integration is configured
+        # + enabled (defense-in-depth — a stale tab could still carry
+        # allow_github=true in its DOM after the user paused the integration
+        # elsewhere).
+        _gh_read_tools = {
+            "gh_me", "gh_list_my_prs", "gh_get_pr", "gh_get_pr_diff",
+            "gh_list_pr_comments", "gh_search_issues", "gh_get_notifications",
+        }
+        _gh_write_tools = {
+            "gh_post_pr_comment", "gh_post_issue_comment",
+            "gh_open_pr", "gh_edit_pr", "gh_close_issue",
+            "gh_push_commits", "gh_mark_notification_read",
+        }
+        # Reuse the _GitHubState loaded above (or create it if GitHub wasn't
+        # toggled on for the turn — in that case we're disabling everything).
+        if not _gh:
+            _gh = _GitHubState(getattr(sess, "owner", None) or "")
+        if str(allow_github).lower() != "true" or not _gh.is_active:
+            disabled_tools.update(_gh_read_tools | _gh_write_tools)
+        elif str(allow_github_write).lower() != "true" or not _gh.write_active:
+            # Read tools allowed, but write tools require BOTH the per-turn
+            # opt-in AND write_enabled persisted in Settings.
+            disabled_tools.update(_gh_write_tools)
 
         # Nobody/incognito mode: deny tools that would expose the user's
         # persistent memory, past chats, or other identity-linked data.
@@ -963,6 +1111,7 @@ def setup_chat_routes(
                         disabled_tools=disabled_tools if disabled_tools else None,
                         owner=_user,
                         fallbacks=_fallback_candidates,
+                        github_briefing=_gh_briefing_text,
                     ):
                         if chunk.startswith("data: ") and not chunk.startswith("data: [DONE]"):
                             try:
