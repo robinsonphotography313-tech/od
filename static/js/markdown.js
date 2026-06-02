@@ -7,6 +7,17 @@
 import uiModule from './ui.js';
 import { splitTableRow } from './markdown/tableRow.js';
 
+import { EMOJI_GROUPS } from './emojiPicker.js';
+
+const VS15 = '\uFE0E';
+const _AI_SHORTCODE_MAP = {};
+
+EMOJI_GROUPS.forEach(g => {
+  g.items.forEach(([c, l]) => {
+    _AI_SHORTCODE_MAP[`:${l}:`] = c + VS15;
+  });
+});
+
 var escapeHtml = uiModule.esc;
 
 function safeLinkUrl(rawUrl) {
@@ -351,6 +362,9 @@ export function createCollapsible(contentMarkdown, label = 'details') {
 }
 
 export function processWithThinking(text) {
+  if (text && /:[a-z0-9_-]+:/.test(text)) {
+    text = text.replace(/:[a-z0-9_-]+:/g, m => _AI_SHORTCODE_MAP[m] || m);
+  }
   const { thinkingBlocks, content, thinkingTime } = extractThinkingBlocks(text);
 
   let html = '';

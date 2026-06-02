@@ -16,7 +16,7 @@ const I = (path) => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none"
 // asks the browser to use text (monochrome) presentation if available.
 const VS15 = '\uFE0E';
 
-const EMOJI_GROUPS = [
+export const EMOJI_GROUPS = [
   {
     name: 'Faces & Hearts',
     // Only chars with a genuine monochrome (text) presentation. VS15 is appended
